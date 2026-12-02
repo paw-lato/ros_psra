@@ -80,3 +80,75 @@ ros2 launch roboracer_sim simulation.launch.py track:=linefollower_track
 Tory:
 - `linefollower_track_easy`
 - `linefollower_track` (domyślny w simulation)
+
+
+## --- HIL z Jetsonem (PC = Gazebo, Jetson = percepcja + regulator) ---
+
+PC i Jetson muszą być w tej samej sieci (najlepiej kabel Ethernet dla płynnego obrazu z kamery) i mieć ten sam `ROS_DOMAIN_ID` (np. `6`).
+
+### 1. Jednorazowe przygotowanie pakietu na Jetsonie
+
+```bash
+sudo apt update && sudo apt install -y \
+  ros-jazzy-cv-bridge python3-opencv \
+  ros-jazzy-geometry-msgs ros-jazzy-nav-msgs \
+  ros-jazzy-sensor-msgs ros-jazzy-visualization-msgs
+
+cd ~/PSRiA/AdamekLatoGlodKur/src
+git clone https://github.com/paw-lato/ros_psra.git roboracer_sim
+
+cd ~/PSRiA/AdamekLatoGlodKur
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install --packages-select roboracer_sim
+```
+
+### 2. Uruchomienie symulacji na PC (Docker)
+
+```bash
+export ROS_DOMAIN_ID=6
+source ~/ros2_ws/install/setup.bash
+
+# Terminal 1 – Gazebo + RViz + mostek (czas rzeczywisty rtf:=1.0)
+ros2 launch roboracer_sim simulation.launch.py track:=linefollower_track_easy rtf:=1.0
+
+# Terminal 2 (opcjonalnie) – ewaluacja przejazdu
+ros2 run roboracer_sim evaluate_run --ros-args \
+  -p use_sim_time:=true \
+  -p controller_name:=pid_hil \
+  -p track:=linefollower_track_easy
+```
+
+### 3. Uruchomienie percepcji i regulatora na Jetsonie
+
+W **każdym** nowym terminalu na Jetsonie ustaw domenę i załaduj środowisko (nie dodawaj `install/setup.bash` do `~/.bashrc`, jeśli z Jetsona korzysta inny zespół):
+
+```bash
+cd ~/PSRiA/AdamekLatoGlodKur
+export ROS_DOMAIN_ID=6
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+```
+
+Sprawdzenie połączenia z PC (powinny być widoczne m.in. `/camera/color/image_raw`, `/odom_gt`, `/cmd_vel`, `/clock`):
+```bash
+ros2 topic list
+```
+
+**Tryb z kamerą (`line_perception` + regulator):**
+```bash
+# Terminal 1 na Jetsonie – percepcja linii z kamery
+ros2 run roboracer_sim line_perception --ros-args -p use_sim_time:=true
+
+# Terminal 2 na Jetsonie – wybrany regulator (jeden z poniższych)
+ros2 run roboracer_sim roboracer_pid --ros-args -p use_sim_time:=true -p use_camera:=true
+ros2 run roboracer_sim pure_pursuit --ros-args -p use_sim_time:=true -p path_source:=camera
+ros2 run roboracer_sim control_stanley --ros-args -p use_sim_time:=true -p path_source:=camera
+```
+
+**Tryb GT (CSV z `/track/get_path` + `/odom_gt`, bez `line_perception`):**
+```bash
+ros2 run roboracer_sim roboracer_pid --ros-args -p use_sim_time:=true -p use_camera:=false
+ros2 run roboracer_sim pure_pursuit --ros-args -p use_sim_time:=true -p path_source:=gt
+ros2 run roboracer_sim control_stanley --ros-args -p use_sim_time:=true -p path_source:=gt
+```
+
