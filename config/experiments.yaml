@@ -1,0 +1,157 @@
+# Konfiguracja serii eksperymentów dla run_experiments.py
+# Przykłady użycia:
+#   ros2 run roboracer_sim run_experiments
+#   ros2 run roboracer_sim run_experiments --controller stanley,pid
+#   ros2 run roboracer_sim run_experiments --only "stanley_*" --track hard --name stanley_hard
+#   ros2 run roboracer_sim run_experiments --only stanley_cam_smooth --set ks=0.3 --grid k=1.4,1.8 --dry-run
+#   ros2 run roboracer_sim run_experiments --results-dir experiment_results/custom --resume
+
+defaults:
+  easy: true            # true = linefollower_track_easy, false = linefollower_track
+  path_source: camera   # camera | gt
+  gui: false
+  rviz: false
+  rtf: 5.0
+  max_sim_time: 300.0   # limit czasu symulacji na 1 okrążenie [s] (0 = brak)
+  stall_timeout: 15.0   # przerwij po tylu [s] bez postępu na torze (0 = brak)
+  start_timeout: 30.0   # przerwij jeśli pojazd nie ruszy ze startu w tyle [s]
+  timeout_sec: 360      # limit czasu rzeczywistego na 1 przebieg [s]
+
+experiments:
+  # ---------------- STANLEY ----------------
+  - name: stanley_cam_smooth
+    controller: stanley
+    params:
+      k: 1.2
+      ks: 0.25
+      speed_min: 0.40
+      speed_max: 1.10
+      accel_limit: 0.6
+      curve_gain: 2.5
+
+  - name: stanley_cam_balanced
+    controller: stanley
+    params:
+      k: 1.4
+      ks: 0.30
+      speed_min: 0.55
+      speed_max: 1.60
+      accel_limit: 1.2
+      decel_limit: 4.5
+      curve_gain: 2.5
+      max_lateral_accel: 0.6
+      k_d_psi: 0.4
+
+  # Domyślna konfiguracja dostrojona dla toru trudnego (stanley_cam_fast__k1.8_speed_max2)
+  - name: stanley_cam_tuned
+    controller: stanley
+    params:
+      k: 1.8
+      ks: 0.30
+      speed_min: 0.60
+      speed_max: 2.0
+      accel_limit: 1.6
+      decel_limit: 5.0
+      curve_gain: 2.5
+      max_lateral_accel: 0.6
+      k_d_psi: 0.4
+      k_ff: 0.0
+      lead_time: 0.0
+
+  - name: stanley_cam_fast
+    controller: stanley
+    params:
+      k: 1.8
+      ks: 0.30
+      speed_min: 0.60
+      speed_max: 2.5
+      accel_limit: 1.6
+      decel_limit: 5.0
+      curve_gain: 2.5
+      max_lateral_accel: 0.6
+      k_d_psi: 0.4
+      k_ff: 0.0
+      lead_time: 0.0
+
+  # ---------------- PURE PURSUIT ----------------
+  - name: pp_cam_safe
+    controller: pure_pursuit
+    params:
+      lookahead_min: 0.40
+      lookahead_max: 1.10
+      desired_speed: 0.50
+      max_lateral_accel: 0.20
+      max_angular_speed: 1.0
+
+  - name: pp_cam_balanced
+    controller: pure_pursuit
+    params:
+      control_rate: 50.0
+      lookahead_min: 0.35
+      lookahead_max: 1.00
+      desired_speed: 1.20
+      max_lateral_accel: 0.14
+      max_angular_speed: 0.90
+
+  - name: pp_cam_fast
+    controller: pure_pursuit
+    params:
+      control_rate: 50.0
+      lookahead_min: 0.40
+      lookahead_max: 1.20
+      desired_speed: 1.80
+      max_lateral_accel: 0.20
+      max_angular_speed: 1.00
+
+  # ---------------- PID ----------------
+  - name: pid_cam_baseline
+    controller: pid
+    params:
+      speed: 0.30
+      kp: 2.0
+      ki: 0.5
+      kd: 0.3
+      max_angular_speed: 0.6
+
+  - name: pid_cam_precise
+    controller: pid
+    params:
+      speed: 0.85
+      kp: 2.6
+      ki: 0.05
+      kd: 0.65
+      max_angular_speed: 1.4
+      min_turn_factor: 0.16
+      integral_limit: 0.10
+
+  - name: pid_cam_balanced
+    controller: pid
+    params:
+      speed: 0.90
+      kp: 2.7
+      ki: 0.10
+      kd: 0.60
+      max_angular_speed: 1.5
+      min_turn_factor: 0.18
+      integral_limit: 0.15
+
+  - name: pid_cam_fast
+    controller: pid
+    params:
+      speed: 1.25
+      kp: 3.2
+      ki: 0.05
+      kd: 0.70
+      max_angular_speed: 2.1
+      min_turn_factor: 0.14
+      integral_limit: 0.10
+
+  # Przykład siatki (grid sweep) w YAML:
+  # - name: stanley_sweep
+  #   controller: stanley
+  #   params:
+  #     ks: 0.30
+  #     speed_min: 0.60
+  #   grid:
+  #     k: [1.4, 1.8]
+  #     speed_max: [2.0, 2.5]

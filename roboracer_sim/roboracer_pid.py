@@ -12,15 +12,18 @@ class HeadingPid(Node):
     def __init__(self):
         super().__init__('heading_pid')
 
-        self.declare_parameter('speed', 0.3)
+        # True gdy experiment path_source:=camera
+        self.declare_parameter('use_camera', False)
+        self.use_camera = bool(self.get_parameter('use_camera').value)
+
+        self.declare_parameter('speed', 0.25 if self.use_camera else 0.3)
         self.declare_parameter('kp', 2.0)
         self.declare_parameter('ki', 0.5)
         self.declare_parameter('kd', 0.3)
+        self.declare_parameter('max_angular_speed', 0.5)
+        self.declare_parameter('min_turn_factor', 0.2 if self.use_camera else 0.35)
+        self.declare_parameter('integral_limit', 0.2)
         self.declare_parameter('waypoint_tolerance', 1.0)
-        # True gdy experiment path_source:=camera
-        self.declare_parameter('use_camera', False)
-
-        self.use_camera = bool(self.get_parameter('use_camera').value)
         self.waypoint_index = 0
         self.integral = 0.0
         self.previous_error = None
@@ -119,9 +122,10 @@ class HeadingPid(Node):
             now - self.previous_time
         ).nanoseconds / 1e9
         derivative = 0.0
+        integral_limit = float(self.get_parameter('integral_limit').value)
         if dt > 1e-4:
             self.integral += error * dt
-            self.integral = max(-0.2, min(0.2, self.integral))
+            self.integral = max(-integral_limit, min(integral_limit, self.integral))
             if self.previous_error is not None:
                 derivative = self.wrap_angle(error - self.previous_error) / dt
         angular_speed = (
@@ -129,15 +133,14 @@ class HeadingPid(Node):
             + float(self.get_parameter('ki').value) * self.integral
             + float(self.get_parameter('kd').value) * derivative
         )
-        angular_speed = max(-0.5, min(0.5, angular_speed))
+        max_omega = float(self.get_parameter('max_angular_speed').value)
+        angular_speed = max(-max_omega, min(max_omega, angular_speed))
 
         speed = float(self.get_parameter('speed').value)
+        min_turn = float(self.get_parameter('min_turn_factor').value)
         # Ostry zakręt → zwolnij
-        turn_factor = max(0.2, math.cos(error) ** 2)
-        if self.use_camera:
-            speed = min(speed, 0.25) * turn_factor
-        else:
-            speed = speed * max(0.35, turn_factor)
+        turn_factor = max(min_turn, math.cos(error) ** 2)
+        speed = speed * turn_factor
 
         command = Twist()
         command.linear.x = speed

@@ -1,3 +1,4 @@
 __pycache__/
-*.py[cod]__pycache__/
-*.pyc
+*.py[cod]
+*.log
+experiment_results/

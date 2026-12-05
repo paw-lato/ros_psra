@@ -16,29 +16,26 @@ class PurePursuit(Node):
     def __init__(self):
         super().__init__('pure_pursuit')
 
-        self.declare_parameter('lookahead_min', 1.2)
-        self.declare_parameter('lookahead_max', 3.8)
-        self.declare_parameter('desired_speed', 1.2)
-        self.declare_parameter('max_lateral_accel', 0.4)
-        self.declare_parameter('max_angular_speed', 1.2)
-        self.declare_parameter('odom_timeout', 0.5)
         self.declare_parameter('path_source', 'gt')  # gt | camera
-
-        self.ld_min = self.get_parameter('lookahead_min').value
-        self.ld_max = self.get_parameter('lookahead_max').value
-        self.v_desired = self.get_parameter('desired_speed').value
-        self.ay_max = self.get_parameter('max_lateral_accel').value
-        self.omega_max = self.get_parameter('max_angular_speed').value
-        self.odom_timeout = self.get_parameter('odom_timeout').value
         self.path_source = str(self.get_parameter('path_source').value)
-        self.closed_path = self.path_source != 'camera'
+        is_camera = self.path_source == 'camera'
+        self.closed_path = not is_camera
 
-        if self.path_source == 'camera':
-            self.ld_min = min(float(self.ld_min), 0.35)
-            self.ld_max = min(float(self.ld_max), 1.2)
-            self.v_desired = min(float(self.v_desired), 0.45)
-            self.ay_max = min(float(self.ay_max), 0.12)
-            self.omega_max = min(float(self.omega_max), 0.9)
+        self.declare_parameter('lookahead_min', 0.35 if is_camera else 1.2)
+        self.declare_parameter('lookahead_max', 1.2 if is_camera else 3.8)
+        self.declare_parameter('desired_speed', 0.45 if is_camera else 1.2)
+        self.declare_parameter('max_lateral_accel', 0.12 if is_camera else 0.4)
+        self.declare_parameter('max_angular_speed', 0.9 if is_camera else 1.2)
+        self.declare_parameter('odom_timeout', 0.5)
+        self.declare_parameter('control_rate', 10.0)
+
+        self.ld_min = float(self.get_parameter('lookahead_min').value)
+        self.ld_max = float(self.get_parameter('lookahead_max').value)
+        self.v_desired = float(self.get_parameter('desired_speed').value)
+        self.ay_max = float(self.get_parameter('max_lateral_accel').value)
+        self.omega_max = float(self.get_parameter('max_angular_speed').value)
+        self.odom_timeout = float(self.get_parameter('odom_timeout').value)
+        control_rate = float(self.get_parameter('control_rate').value)
 
         self.x = None
         self.y = None
@@ -67,7 +64,7 @@ class PurePursuit(Node):
             self.get_logger().info('Pure Pursuit: waypointy z GT (/track/get_path)')
 
         self.create_subscription(Odometry, '/odom_gt', self.odom_callback, 10)
-        self.create_timer(0.1, self.control_loop)
+        self.create_timer(1.0 / max(control_rate, 1.0), self.control_loop)
 
     def load_waypoints_gt(self):
         client = self.create_client(GetPlan, '/track/get_path')
