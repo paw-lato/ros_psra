@@ -1,238 +1,189 @@
-"""Jeden launch: symulacja + wybrany regulator + ewaluacja."""
+"""Jeden launch dla PC i Jetsona (HIL).
+
+Tryby (`role`):
+  all    – PC: symulacja + percepcja + regulator + ewaluacja (domyślny)
+  sim    – PC (HIL): tylko symulacja + ewaluacja
+  jetson – Jetson (HIL): tylko percepcja + regulator (bez Gazebo/RViz)
+"""
 
 import os
+from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
-
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
+    LogInfo,
     OpaqueFunction,
     RegisterEventHandler,
     Shutdown,
 )
-from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PythonExpression
-
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+import yaml
 
 
-def _build_experiment_nodes(context):
-    controller = LaunchConfiguration('controller').perform(context)
-    path_source = LaunchConfiguration('path_source').perform(context)
-    hil = LaunchConfiguration('hil').perform(context) == 'true'
-    easy = LaunchConfiguration('easy').perform(context)
-    track = 'linefollower_track_easy' if easy == 'true' else 'linefollower_track'
-    params_file = LaunchConfiguration('params_file').perform(context).strip()
-    run_name = LaunchConfiguration('run_name').perform(context).strip() or controller
-    results_dir = LaunchConfiguration('results_dir').perform(context).strip()
-    exit_on_finish = LaunchConfiguration('exit_on_finish').perform(context) == 'true'
-    max_sim_time = float(LaunchConfiguration('max_sim_time').perform(context))
-    stall_timeout = float(LaunchConfiguration('stall_timeout').perform(context))
-    start_timeout = float(LaunchConfiguration('start_timeout').perform(context))
+CONTROLLERS = {
+    'pid': ('roboracer_pid', 'heading_pid'),
+    'stanley': ('control_stanley', 'control_stanley'),
+    'pure_pursuit': ('pure_pursuit', 'pure_pursuit'),
+}
 
-    controller_map = {
-        'pid': ('roboracer_pid', 'heading_pid'),
-        'stanley': ('control_stanley', 'control_stanley'),
-        'pure_pursuit': ('pure_pursuit', 'pure_pursuit'),
-    }
-    actions = []
-    if not hil:
-        executable, node_name = controller_map[controller]
 
+def _load_profile(pkg_dir: str, name: str) -> tuple[str, str, dict]:
+    cfg_path = Path(pkg_dir) / 'config' / 'experiments.yaml'
+    cfg = yaml.safe_load(cfg_path.read_text(encoding='utf-8')) or {}
+    default_src = str((cfg.get('defaults') or {}).get('path_source', 'camera'))
+    for exp in cfg.get('experiments') or []:
+        if str(exp.get('name', '')) == name:
+            params = {
+                str(k): (float(v) if isinstance(v, int) and not isinstance(v, bool) else v)
+                for k, v in (exp.get('params') or {}).items()
+            }
+            return str(exp['controller']), str(exp.get('path_source', default_src)), params
+    raise RuntimeError(f'Nie znaleziono profilu "{name}" w {cfg_path}')
+
+
+def _build_nodes(context):
+    pkg_dir = get_package_share_directory('roboracer_sim')
+    arg = lambda k: LaunchConfiguration(k).perform(context).strip()
+
+    role = arg('role')
+    experiment = arg('experiment')
+    controller = arg('controller')
+    path_source = arg('path_source')
+    use_sim_time = arg('use_sim_time') == 'true'
+    params_file = arg('params_file')
+    track = 'linefollower_track_easy' if arg('easy') == 'true' else 'linefollower_track'
+
+    exp_params = {}
+    if experiment:
+        exp_ctrl, exp_src, exp_params = _load_profile(pkg_dir, experiment)
+        controller = controller or exp_ctrl
+        path_source = path_source or exp_src
+    controller = controller or 'pid'
+    path_source = path_source or ('camera' if role == 'jetson' else 'gt')
+    if controller not in CONTROLLERS:
+        raise RuntimeError(f'Nieznany regulator "{controller}" (pid | stanley | pure_pursuit)')
+    if path_source not in ('gt', 'camera'):
+        raise RuntimeError(f'Nieznane path_source "{path_source}" (gt | camera)')
+
+    actions = [
+        LogInfo(msg=f'experiment.launch: role={role}, controller={controller}, path_source={path_source}')
+    ]
+
+    # 1. Symulacja (tylko na PC: role = all | sim)
+    if role in ('all', 'sim'):
+        actions.append(
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(
+                    os.path.join(pkg_dir, 'launch', 'simulation.launch.py')
+                ),
+                launch_arguments={
+                    'track': track,
+                    'rviz': arg('rviz'),
+                    'gui': arg('gui'),
+                    'body': arg('body'),
+                    'model': arg('model'),
+                    'rtf': arg('rtf'),
+                }.items(),
+            )
+        )
+
+    # 2. Percepcja + regulator (na PC dla role=all, na Jetsonie dla role=jetson)
+    if role in ('all', 'jetson'):
+        if path_source == 'camera':
+            actions.append(
+                Node(
+                    package='roboracer_sim',
+                    executable='line_perception',
+                    name='line_perception',
+                    output='screen',
+                    parameters=[{'use_sim_time': use_sim_time}],
+                )
+            )
+
+        executable, node_name = CONTROLLERS[controller]
+        base_params = dict(exp_params)
+        base_params['use_sim_time'] = use_sim_time
         if controller == 'pid':
-            ctrl_params = [{
-                'use_sim_time': True,
-                'use_camera': path_source == 'camera',
-            }]
+            base_params['use_camera'] = path_source == 'camera'
         else:
-            ctrl_params = [{
-                'use_sim_time': True,
-                'path_source': path_source,
-            }]
+            base_params['path_source'] = path_source
+
+        ctrl_params = [base_params]
         if params_file:
             ctrl_params.append(params_file)
 
-        controller_node = Node(
-            package='roboracer_sim',
-            executable=executable,
-            name=node_name,
-            output='screen',
-            parameters=ctrl_params,
-        )
-        actions.append(controller_node)
-
-    evaluate_node = Node(
-        package='roboracer_sim',
-        executable='evaluate_run',
-        name='evaluate_run',
-        output='screen',
-        parameters=[{
-            'use_sim_time': True,
-            'controller_name': controller,
-            'path_source': path_source,
-            'track': track,
-            'odom_topic': '/odom_gt',
-            'report_period': 10.0,
-            'run_name': run_name,
-            'results_dir': results_dir,
-            'exit_on_finish': exit_on_finish,
-            'max_sim_time': max_sim_time,
-            'stall_timeout': stall_timeout,
-            'start_timeout': start_timeout,
-        }],
-    )
-
-    actions.append(evaluate_node)
-
-    if exit_on_finish:
         actions.append(
-            RegisterEventHandler(
-                OnProcessExit(
-                    target_action=evaluate_node,
-                    on_exit=[Shutdown(reason='Okrążenie zakończone')],
-                )
+            Node(
+                package='roboracer_sim',
+                executable=executable,
+                name=node_name,
+                output='screen',
+                parameters=ctrl_params,
             )
         )
+
+    # 3. Ewaluacja (tylko na PC: role = all | sim)
+    if role in ('all', 'sim'):
+        exit_on_finish = arg('exit_on_finish') == 'true'
+        evaluate_node = Node(
+            package='roboracer_sim',
+            executable='evaluate_run',
+            name='evaluate_run',
+            output='screen',
+            parameters=[{
+                'use_sim_time': True,
+                'controller_name': controller,
+                'path_source': path_source,
+                'track': track,
+                'odom_topic': '/odom_gt',
+                'report_period': 10.0,
+                'run_name': arg('run_name') or experiment or controller,
+                'results_dir': arg('results_dir'),
+                'exit_on_finish': exit_on_finish,
+                'max_sim_time': float(arg('max_sim_time')),
+                'stall_timeout': float(arg('stall_timeout')),
+                'start_timeout': float(arg('start_timeout')),
+            }],
+        )
+        actions.append(evaluate_node)
+        if exit_on_finish:
+            actions.append(
+                RegisterEventHandler(
+                    OnProcessExit(
+                        target_action=evaluate_node,
+                        on_exit=[Shutdown(reason='Okrążenie zakończone')],
+                    )
+                )
+            )
 
     return actions
 
 
 def generate_launch_description():
-    pkg_dir = get_package_share_directory('roboracer_sim')
-
-    controller_arg = DeclareLaunchArgument(
-        'controller',
-        default_value='pid',
-        description='Regulator: pid, stanley albo pure_pursuit',
-        choices=['pid', 'stanley', 'pure_pursuit'],
-    )
-    easy_arg = DeclareLaunchArgument(
-        'easy',
-        default_value='true',
-        description='true = linefollower_track_easy, false = linefollower_track',
-    )
-    track = PythonExpression([
-        "'linefollower_track_easy' if '",
-        LaunchConfiguration('easy'),
-        "' == 'true' else 'linefollower_track'",
-    ])
-    rviz_arg = DeclareLaunchArgument(
-        'rviz', default_value='true', description='Czy uruchomić RViz',
-    )
-    gui_arg = DeclareLaunchArgument(
-        'gui', default_value='true',
-        description='Czy pokazać okno Gazebo (false = headless)',
-    )
-    body_arg = DeclareLaunchArgument(
-        'body', default_value='shell', choices=['shell', 'open'],
-        description='Wygląd nadwozia',
-    )
-    model_arg = DeclareLaunchArgument(
-        'model', default_value='gym', choices=['classic', 'gym'],
-        description='Wariant modelu: classic (STL) albo gym (GLB)',
-    )
-    rtf_arg = DeclareLaunchArgument(
-        'rtf', default_value='1.0',
-        description='Gazebo real_time_factor (1=realtime, >1 szybciej; 0 jest ignorowane)',
-    )
-    path_source_arg = DeclareLaunchArgument(
-        'path_source',
-        default_value='gt',
-        choices=['gt', 'camera'],
-        description='Źródło ścieżki: gt (CSV) albo camera (line_perception)',
-    )
-    hil_arg = DeclareLaunchArgument(
-        'hil',
-        default_value='false',
-        choices=['true', 'false'],
-        description='Tryb HIL: na PC tylko symulacja + ewaluacja, percepcja i regulator na Jetsonie',
-    )
-    params_file_arg = DeclareLaunchArgument(
-        'params_file',
-        default_value='',
-        description='Opcjonalny plik YAML z parametrami wybranego regulatora',
-    )
-    run_name_arg = DeclareLaunchArgument(
-        'run_name',
-        default_value='',
-        description='Nazwa przebiegu eksperymentu (używana w results_dir)',
-    )
-    results_dir_arg = DeclareLaunchArgument(
-        'results_dir',
-        default_value='',
-        description='Katalog zapisu metryk CSV i trajektorii',
-    )
-    exit_on_finish_arg = DeclareLaunchArgument(
-        'exit_on_finish',
-        default_value='false',
-        description='Zakończ cały launch automatycznie po 1 okrążeniu',
-    )
-    max_sim_time_arg = DeclareLaunchArgument(
-        'max_sim_time',
-        default_value='0.0',
-        description='Limit czasu symulacji [s] na okrążenie (0 = brak)',
-    )
-    stall_timeout_arg = DeclareLaunchArgument(
-        'stall_timeout',
-        default_value='0.0',
-        description='Limit czasu symulacji [s] bez postępu na torze (0 = brak)',
-    )
-    start_timeout_arg = DeclareLaunchArgument(
-        'start_timeout',
-        default_value='0.0',
-        description='Limit czasu symulacji [s] na ruszenie ze startu (0 = brak)',
-    )
-
-    simulation = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(pkg_dir, 'launch', 'simulation.launch.py')
-        ),
-        launch_arguments={
-            'track': track,
-            'rviz': LaunchConfiguration('rviz'),
-            'gui': LaunchConfiguration('gui'),
-            'body': LaunchConfiguration('body'),
-            'model': LaunchConfiguration('model'),
-            'rtf': LaunchConfiguration('rtf'),
-        }.items(),
-    )
-
-    line_perception_node = Node(
-        package='roboracer_sim',
-        executable='line_perception',
-        name='line_perception',
-        output='screen',
-        parameters=[{'use_sim_time': True}],
-        condition=IfCondition(
-            PythonExpression([
-                "'", LaunchConfiguration('path_source'), "' == 'camera' and '",
-                LaunchConfiguration('hil'), "' != 'true'",
-            ])
-        ),
-    )
-
     return LaunchDescription([
-        controller_arg,
-        easy_arg,
-        rviz_arg,
-        gui_arg,
-        body_arg,
-        model_arg,
-        rtf_arg,
-        path_source_arg,
-        hil_arg,
-        params_file_arg,
-        run_name_arg,
-        results_dir_arg,
-        exit_on_finish_arg,
-        max_sim_time_arg,
-        stall_timeout_arg,
-        start_timeout_arg,
-        simulation,
-        line_perception_node,
-        OpaqueFunction(function=_build_experiment_nodes),
+        DeclareLaunchArgument('role', default_value='all', choices=['all', 'sim', 'jetson']),
+        DeclareLaunchArgument('controller', default_value=''),
+        DeclareLaunchArgument('experiment', default_value=''),
+        DeclareLaunchArgument('path_source', default_value=''),
+        DeclareLaunchArgument('use_sim_time', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('easy', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('body', default_value='shell', choices=['shell', 'open']),
+        DeclareLaunchArgument('model', default_value='gym', choices=['classic', 'gym']),
+        DeclareLaunchArgument('rtf', default_value='1.0'),
+        DeclareLaunchArgument('params_file', default_value=''),
+        DeclareLaunchArgument('run_name', default_value=''),
+        DeclareLaunchArgument('results_dir', default_value=''),
+        DeclareLaunchArgument('exit_on_finish', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('max_sim_time', default_value='0.0'),
+        DeclareLaunchArgument('stall_timeout', default_value='0.0'),
+        DeclareLaunchArgument('start_timeout', default_value='0.0'),
+        OpaqueFunction(function=_build_nodes),
     ])

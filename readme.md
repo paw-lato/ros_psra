@@ -135,50 +135,44 @@ source /opt/ros/jazzy/setup.bash
 colcon build --symlink-install --packages-select roboracer_sim
 ```
 
-### 2. Seria eksperymentów HIL (jak `run_experiments`, ale percepcja + regulator na Jetsonie)
+### 2. Seria eksperymentów HIL (PC = Gazebo + ewaluacja, Jetson = percepcja + regulator)
 
-**A. Tryb automatyczny przez SSH (`--hil-ssh`) — jedna komenda na PC:**
-
-PC otwiera jedno połączenie SSH do Jetsona (hasło tylko raz, jeśli nie ma kluczy), dla każdego eksperymentu wysyła `params.yaml`, odpala `hil_jetson.launch.py` na Jetsonie, uruchamia Gazebo + `evaluate_run` na PC (`rtf=1.0` domyślnie w HIL), zapisuje wyniki do `experiment_results/` i sprząta procesy na obu maszynach:
+**A. Automatycznie przez SSH (`--jetson`) — jedna komenda na PC:**
 
 ```bash
 export ROS_DOMAIN_ID=6
 source ~/ros2_ws/install/setup.bash
 
-# Wszystkie eksperymenty z experiments.yaml (albo wybrane przez --only / --controller)
+# Jeden test z podglądem Gazebo i RViz (domyślny workspace na Jetsonie: ~/PSRiA/AdamekLatoGlodKur, rtf=1.0):
 ros2 run roboracer_sim run_experiments \
-  --hil-ssh lsriw@<IP_JETSONA> \
-  --hil-ws ~/PSRiA/AdamekLatoGlodKur \
-  --only "stanley_cam_smooth,pid_cam_balanced,pp_cam_balanced" \
-  --name hil_jetson
+  --jetson lsriw@<IP_JETSONA> \
+  --only stanley_cam_smooth \
+  --gui --rviz --name hil_test
 
-# Z podglądem Gazebo i RViz:
-ros2 run roboracer_sim run_experiments \
-  --hil-ssh lsriw@<IP_JETSONA> \
-  --only stanley_cam_smooth --gui --rviz --name hil_test
+# Cała seria z experiments.yaml (bez GUI):
+ros2 run roboracer_sim run_experiments --jetson lsriw@<IP_JETSONA> --name hil_all
 ```
 
-**B. Tryb ręczny HIL (bez SSH — dwa terminale: PC + Jetson):**
-
-```bash
-# PC — symulacja + ewaluacja, przed każdym przejazdem wypisuje gotową komendę dla Jetsona:
-ros2 run roboracer_sim run_experiments --hil --only stanley_cam_smooth --gui --rviz
-
-# Jetson — jedno polecenie odpala line_perception + regulator z dokładnymi parametrami z experiments.yaml:
-cd ~/PSRiA/AdamekLatoGlodKur
-export ROS_DOMAIN_ID=6
-source /opt/ros/jazzy/setup.bash && source install/setup.bash
-ros2 launch roboracer_sim hil_jetson.launch.py experiment:=stanley_cam_smooth
-```
-
-**C. Pojedynczy przejazd HIL przez `experiment.launch.py`:**
+**B. Ręcznie (bez SSH — dwa terminale, ten sam `experiment.launch.py`):**
 
 ```bash
 # PC:
-ros2 launch roboracer_sim experiment.launch.py controller:=stanley path_source:=camera hil:=true rtf:=1.0
+ros2 run roboracer_sim run_experiments --hil --only stanley_cam_smooth --gui --rviz
 
 # Jetson:
-ros2 launch roboracer_sim hil_jetson.launch.py controller:=stanley path_source:=camera use_sim_time:=true
+cd ~/PSRiA/AdamekLatoGlodKur && export ROS_DOMAIN_ID=6
+source /opt/ros/jazzy/setup.bash && source install/setup.bash
+ros2 launch roboracer_sim experiment.launch.py role:=jetson experiment:=stanley_cam_smooth
+```
+
+**C. Pojedynczy przejazd HIL bezpośrednio przez `experiment.launch.py`:**
+
+```bash
+# PC:
+ros2 launch roboracer_sim experiment.launch.py role:=sim controller:=stanley path_source:=camera rtf:=1.0
+
+# Jetson:
+ros2 launch roboracer_sim experiment.launch.py role:=jetson controller:=stanley path_source:=camera
 ```
 
 
