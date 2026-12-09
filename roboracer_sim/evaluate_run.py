@@ -55,7 +55,7 @@ def distance_point_to_segment(px, py, ax, ay, bx, by):
     return math.hypot(px - cx, py - cy), t
 
 
-def lateral_error_and_progress(px, py, points, segment_lengths, prev_s=None, total_length=None):
+def lateral_error_and_progress(px, py, points, segment_lengths, prev_s=None):
     # CTE = min odległość; postęp s wybierany ciągle względem prev_s.
     # Na zamkniętej pętli start≈meta: s=0 i s=L to ten sam punkt — NIE używamy
     # zawinięcia (bo |0−L|_wrap=0), tylko abs(s−prev_s) na odcinku [0, L].
@@ -108,29 +108,46 @@ class EvaluateRun(Node):
 
         ########### PARAMETRY #########
         self.declare_parameter('controller_name', 'unknown')
+        self.declare_parameter('path_source', 'gt')
         self.declare_parameter('track', 'linefollower_track')
         self.declare_parameter('odom_topic', '/odom_gt')
         self.declare_parameter('report_period', 10.0)  # sekundy między raportami
         self.declare_parameter('lap_finish_radius', 1.5)  # [m] powrót do startu
         self.declare_parameter('min_progress_ratio', 0.90)  # min. 90% długości toru
         self.declare_parameter('start_move_distance', 1.0)  # [m] od startu = „wystartował”
+        self.declare_parameter('run_name', '')
+        self.declare_parameter('results_dir', '')
+        self.declare_parameter('exit_on_finish', False)
+        self.declare_parameter('max_sim_time', 0.0)
+        self.declare_parameter('stall_timeout', 0.0)
+        self.declare_parameter('stall_min_progress', 0.25)
+        self.declare_parameter('start_timeout', 0.0)
 
-        self.controller_name = self.get_parameter('controller_name').value
-        track = str(self.get_parameter('track').value)
+        self.controller_name = str(self.get_parameter('controller_name').value)
+        self.path_source = str(self.get_parameter('path_source').value)
+        self.track = str(self.get_parameter('track').value)
         report_period = float(self.get_parameter('report_period').value)
         self.lap_finish_radius = float(self.get_parameter('lap_finish_radius').value)
         self.min_progress_ratio = float(self.get_parameter('min_progress_ratio').value)
         self.start_move_distance = float(self.get_parameter('start_move_distance').value)
+        self.run_name = str(self.get_parameter('run_name').value) or self.controller_name
+        self.results_dir = str(self.get_parameter('results_dir').value)
+        self.exit_on_finish = bool(self.get_parameter('exit_on_finish').value)
+        self.max_sim_time = float(self.get_parameter('max_sim_time').value)
+        self.stall_timeout = float(self.get_parameter('stall_timeout').value)
+        self.stall_min_progress = float(self.get_parameter('stall_min_progress').value)
+        self.start_timeout = float(self.get_parameter('start_timeout').value)
+        self.results_saved = False
 
         ########### ŚCIEŻKA GT (CSV wybranego toru) #########
         csv_path = (
             Path(get_package_share_directory('roboracer_sim'))
             / 'worlds'
-            / track
+            / self.track
             / 'line_gt.csv'
         )
         if not csv_path.is_file():
-            raise RuntimeError(f'Brak GT dla toru "{track}": {csv_path}')
+            raise RuntimeError(f'Brak GT dla toru "{self.track}": {csv_path}')
 
         self.path = load_gt_path(csv_path)
         if len(self.path) < 2:
@@ -149,6 +166,7 @@ class EvaluateRun(Node):
         ########### BUFER POMIARÓW #########
         self.lateral_errors = []  # błąd poprzeczny [m]
         self.speeds = []          # prędkość chwilowa [m/s]
+        self.trajectory = []      # (t, x, y, speed, cte)
         self.distance_traveled = 0.0
         self.prev_x = None
         self.prev_y = None
@@ -158,8 +176,13 @@ class EvaluateRun(Node):
         self.started = False
         self.left_start_zone = False  # trzeba opuścić strefę mety zanim można finiszować
         self.finished = False
+        self.aborted = False
+        self.fail_reason = ''
 
         self.t0 = None  # czas startu pomiaru (po ruszeniu)
+        self.first_odom_time = None
+        self.last_progress_time = None
+        self.last_progress_ref_s = 0.0
         self.sample_count = 0
 
         ########### ROS: SUBSKRYPCJA I TIMER #########
@@ -169,14 +192,18 @@ class EvaluateRun(Node):
 
         self.get_logger().info(
             f'Ewaluacja start ({self.controller_name}): '
-            f'tor={track}, GT={csv_path}, długość={self.total_path_length:.1f} m, '
+            f'tor={self.track}, GT={csv_path}, długość={self.total_path_length:.1f} m, '
             f'temat={odom_topic}, raport co {report_period:.0f} s, max 1 okrążenie'
         )
 
     ########### CALLBACK ODOMETRII GT #########
     def on_odom(self, msg):
-        if self.finished:
+        if self.finished or self.aborted:
             return
+
+        now = self.get_clock().now()
+        if self.first_odom_time is None and now.nanoseconds > 0:
+            self.first_odom_time = now
 
         x = msg.pose.pose.position.x
         y = msg.pose.pose.position.y
@@ -188,12 +215,7 @@ class EvaluateRun(Node):
 
         # Dystans przebyty (łamana trajektoria).
         if self.prev_x is not None:
-            step = math.hypot(x - self.prev_x, y - self.prev_y)
-            self.distance_traveled += step
-            # Gdy twist ~0, szacuj prędkość z przesunięcia (opcjonalnie pomijamy).
-            if speed < 1e-6 and step > 0.0:
-                # Bez dt nie liczymy prędkości z kroku — zostaw 0.
-                pass
+            self.distance_traveled += math.hypot(x - self.prev_x, y - self.prev_y)
         self.prev_x = x
         self.prev_y = y
 
@@ -201,11 +223,13 @@ class EvaluateRun(Node):
         e_lat, s = lateral_error_and_progress(
             x, y, self.path, self.segment_lengths,
             prev_s=self.prev_progress_s,
-            total_length=self.total_path_length,
         )
         self.prev_progress_s = s
         if s > self.max_progress_s:
             self.max_progress_s = s
+        if self.started and self.max_progress_s >= self.last_progress_ref_s + self.stall_min_progress:
+            self.last_progress_ref_s = self.max_progress_s
+            self.last_progress_time = now
 
         dist_to_start = math.hypot(x - self.start_x, y - self.start_y)
 
@@ -213,9 +237,12 @@ class EvaluateRun(Node):
         if not self.started:
             if dist_to_start >= self.start_move_distance:
                 self.started = True
-                self.t0 = self.get_clock().now()
+                self.t0 = now
+                self.last_progress_time = now
+                self.last_progress_ref_s = self.max_progress_s
                 self.get_logger().info('Pomiar rozpoczęty (pojazd odjechał od startu).')
             else:
+                self.check_timeouts(now)
                 return
 
         # Meta wolna dopiero po opuszczeniu strefy startu (start == meta na pętli).
@@ -226,6 +253,7 @@ class EvaluateRun(Node):
 
         self.lateral_errors.append(e_lat)
         self.speeds.append(speed)
+        self.trajectory.append((self.elapsed_seconds(), x, y, speed, e_lat))
         self.sample_count += 1
 
         # Koniec okrążenia: był poza strefą + ≥90% toru + powrót do startu.
@@ -240,10 +268,56 @@ class EvaluateRun(Node):
             self.finished = True
             self.get_logger().info('Wykryto koniec okrążenia.')
             self.print_final_report()
+            self.save_results()
+            if self.exit_on_finish and rclpy.ok():
+                rclpy.shutdown()
+            return
+
+        self.check_timeouts(now)
+
+    def check_timeouts(self, now):
+        if self.finished or self.aborted or now.nanoseconds == 0:
+            return
+        if not self.started:
+            if self.start_timeout > 0.0 and self.first_odom_time is not None:
+                wait_s = (now - self.first_odom_time).nanoseconds / 1e9
+                if wait_s >= self.start_timeout:
+                    self.abort_run(
+                        'start_timeout',
+                        f'pojazd nie ruszył ze startu przez {wait_s:.1f} s symulacji',
+                    )
+            return
+
+        if self.max_sim_time > 0.0 and self.elapsed_seconds() >= self.max_sim_time:
+            self.abort_run(
+                'sim_timeout',
+                f'przekroczono limit czasu symulacji ({self.max_sim_time:.1f} s)',
+            )
+            return
+
+        if self.stall_timeout > 0.0 and self.last_progress_time is not None:
+            stalled_s = (now - self.last_progress_time).nanoseconds / 1e9
+            if stalled_s >= self.stall_timeout:
+                self.abort_run(
+                    'stall',
+                    f'brak postępu (>= {self.stall_min_progress:.2f} m) przez {stalled_s:.1f} s symulacji',
+                )
+
+    def abort_run(self, reason, detail=''):
+        self.aborted = True
+        self.fail_reason = reason
+        self.get_logger().warn(f'Przerwano przejazd [{reason}]: {detail}')
+        self.print_final_report()
+        self.save_results()
+        if self.exit_on_finish and rclpy.ok():
+            rclpy.shutdown()
 
     ########### RAPORT CO 10 S #########
     def on_report_timer(self):
-        if self.finished:
+        if self.finished or self.aborted:
+            return
+        self.check_timeouts(self.get_clock().now())
+        if self.aborted:
             return
         if not self.started or not self.lateral_errors:
             self.get_logger().info(
@@ -285,10 +359,12 @@ class EvaluateRun(Node):
         avg_v = self.distance_traveled / t if t > 1e-6 else 0.0
         title = 'RAPORT KOŃCOWY (1 okrążenie)' if self.finished else 'RAPORT CZĘŚCIOWY'
         time_label = 'czas okrążenia [s]' if self.finished else 'czas pomiaru [s]'
+        reason_line = f'  powód przerwania     : {self.fail_reason}\n' if self.fail_reason else ''
 
         self.get_logger().info(
             f'========== {title} ==========\n'
             f'  controller           : {self.controller_name}\n'
+            f'{reason_line}'
             f'  {time_label:<21}: {t:.2f}\n'
             f'  próbki               : {self.sample_count}\n'
             f'  -- błąd poprzeczny (CTE) --\n'
@@ -307,6 +383,71 @@ class EvaluateRun(Node):
             f'=================================================='
         )
 
+    def save_results(self):
+        if self.results_saved or not self.results_dir:
+            return
+        self.results_saved = True
+
+        out_root = Path(self.results_dir)
+        run_dir = out_root / self.run_name
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        traj_path = run_dir / 'trajectory.csv'
+        with open(traj_path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow(['t', 'x', 'y', 'speed', 'cte'])
+            for row in self.trajectory:
+                writer.writerow([f'{val:.4f}' for val in row])
+
+        e = self.lateral_errors
+        v = self.speeds
+        t = self.elapsed_seconds()
+        avg_v = self.distance_traveled / t if t > 1e-6 else 0.0
+
+        header = [
+            'run_name', 'controller', 'path_source', 'track',
+            'finished', 'lap_time_s', 'cte_rmse_m', 'cte_mean_m',
+            'cte_max_m', 'cte_min_m', 'v_mean_mps', 'v_max_mps',
+            'v_avg_mps', 'distance_m', 'progress_m', 'gt_length_m',
+            'fail_reason',
+        ]
+        new_row = {
+            'run_name': self.run_name,
+            'controller': self.controller_name,
+            'path_source': self.path_source,
+            'track': self.track,
+            'finished': str(int(self.finished)),
+            'lap_time_s': f'{t:.3f}',
+            'cte_rmse_m': f'{rmse(e):.5f}',
+            'cte_mean_m': f'{mean(e):.5f}',
+            'cte_max_m': f'{max(e) if e else 0.0:.5f}',
+            'cte_min_m': f'{min(e) if e else 0.0:.5f}',
+            'v_mean_mps': f'{mean(v):.4f}',
+            'v_max_mps': f'{max(v) if v else 0.0:.4f}',
+            'v_avg_mps': f'{avg_v:.4f}',
+            'distance_m': f'{self.distance_traveled:.3f}',
+            'progress_m': f'{self.max_progress_s:.3f}',
+            'gt_length_m': f'{self.total_path_length:.3f}',
+            'fail_reason': self.fail_reason,
+        }
+
+        summary_path = out_root / 'results.csv'
+        existing = []
+        if summary_path.is_file():
+            with open(summary_path, newline='', encoding='utf-8') as f:
+                existing = [
+                    row for row in csv.DictReader(f)
+                    if row.get('run_name') != self.run_name
+                ]
+        with open(summary_path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=header)
+            writer.writeheader()
+            for row in existing:
+                writer.writerow({k: row.get(k, '') for k in header})
+            writer.writerow(new_row)
+
+        self.get_logger().info(f'Zapisano wyniki do {summary_path} oraz {traj_path}')
+
 
 ########### MAIN #########
 def main(args=None):
@@ -318,9 +459,11 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        if node is not None and not node.finished and node.lateral_errors:
+        if node is not None and not node.finished and not node.aborted and node.lateral_errors:
+            node.fail_reason = 'interrupted'
             node.get_logger().info('Przerwano przed końcem okrążenia — metryki częściowe:')
             node.print_final_report()
+            node.save_results()
         if node is not None:
             node.destroy_node()
         if rclpy.ok():

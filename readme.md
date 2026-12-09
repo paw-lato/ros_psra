@@ -82,6 +82,39 @@ Tory:
 - `linefollower_track` (domyślny w simulation)
 
 
+## --- Serie eksperymentów ---
+
+Konfigurujemy serie eksperymentów poprzez zmianę parametrów w `config/experiments.yaml`
+
+Uruchomienie:
+
+
+- Uruchom wszystkie eksperymenty z config/experiments.yaml
+
+ros2 run roboracer_sim run_experiments
+
+- Filtruj po regulatorze lub nazwie:
+
+ros2 run roboracer_sim run_experiments --controller stanley,pid
+ros2 run roboracer_sim run_experiments --only "stanley_*,pp_cam_safe"
+
+- Szybki sweep parametrów (--set i --grid)
+
+ros2 run roboracer_sim run_experiments --only stanley_cam_smooth \
+  --set ks=0.3 --grid k=1.1,1.3,1.5 --grid speed_max=1.4,1.8 --name stanley_sweep
+
+- Wyniki trafiają do `experiment_results/<name lub timestamp>/`:
+- `results.csv` — metryki przejazdów (`lap_time_s`, `cte_rmse_m`, `v_avg_mps`, status ukończenia / `fail_reason`)
+- `<run_name>/params.yaml` — użyte parametry ROS 2 regulatora
+- `<run_name>/trajectory.csv` — próbkowana trajektoria (`t`, `x`, `y`, `speed`, `cte`)
+
+
+## --- Dashboard wyników ---
+
+- `notebooks/experiment_dashboard.ipynb` — notebook z dashboardem
+- `notebooks/dashboard_utils.py` — logika dashboardu
+
+
 ## --- HIL z Jetsonem (PC = Gazebo, Jetson = percepcja + regulator) ---
 
 PC i Jetson muszą być w tej samej sieci (najlepiej kabel Ethernet dla płynnego obrazu z kamery) i mieć ten sam `ROS_DOMAIN_ID` (np. `6`).
