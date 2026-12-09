@@ -23,6 +23,7 @@ from launch_ros.actions import Node
 def _build_experiment_nodes(context):
     controller = LaunchConfiguration('controller').perform(context)
     path_source = LaunchConfiguration('path_source').perform(context)
+    hil = LaunchConfiguration('hil').perform(context) == 'true'
     easy = LaunchConfiguration('easy').perform(context)
     track = 'linefollower_track_easy' if easy == 'true' else 'linefollower_track'
     params_file = LaunchConfiguration('params_file').perform(context).strip()
@@ -38,28 +39,31 @@ def _build_experiment_nodes(context):
         'stanley': ('control_stanley', 'control_stanley'),
         'pure_pursuit': ('pure_pursuit', 'pure_pursuit'),
     }
-    executable, node_name = controller_map[controller]
+    actions = []
+    if not hil:
+        executable, node_name = controller_map[controller]
 
-    if controller == 'pid':
-        ctrl_params = [{
-            'use_sim_time': True,
-            'use_camera': path_source == 'camera',
-        }]
-    else:
-        ctrl_params = [{
-            'use_sim_time': True,
-            'path_source': path_source,
-        }]
-    if params_file:
-        ctrl_params.append(params_file)
+        if controller == 'pid':
+            ctrl_params = [{
+                'use_sim_time': True,
+                'use_camera': path_source == 'camera',
+            }]
+        else:
+            ctrl_params = [{
+                'use_sim_time': True,
+                'path_source': path_source,
+            }]
+        if params_file:
+            ctrl_params.append(params_file)
 
-    controller_node = Node(
-        package='roboracer_sim',
-        executable=executable,
-        name=node_name,
-        output='screen',
-        parameters=ctrl_params,
-    )
+        controller_node = Node(
+            package='roboracer_sim',
+            executable=executable,
+            name=node_name,
+            output='screen',
+            parameters=ctrl_params,
+        )
+        actions.append(controller_node)
 
     evaluate_node = Node(
         package='roboracer_sim',
@@ -82,7 +86,7 @@ def _build_experiment_nodes(context):
         }],
     )
 
-    actions = [controller_node, evaluate_node]
+    actions.append(evaluate_node)
 
     if exit_on_finish:
         actions.append(
@@ -140,6 +144,12 @@ def generate_launch_description():
         default_value='gt',
         choices=['gt', 'camera'],
         description='Źródło ścieżki: gt (CSV) albo camera (line_perception)',
+    )
+    hil_arg = DeclareLaunchArgument(
+        'hil',
+        default_value='false',
+        choices=['true', 'false'],
+        description='Tryb HIL: na PC tylko symulacja + ewaluacja, percepcja i regulator na Jetsonie',
     )
     params_file_arg = DeclareLaunchArgument(
         'params_file',
@@ -199,7 +209,8 @@ def generate_launch_description():
         parameters=[{'use_sim_time': True}],
         condition=IfCondition(
             PythonExpression([
-                "'", LaunchConfiguration('path_source'), "' == 'camera'"
+                "'", LaunchConfiguration('path_source'), "' == 'camera' and '",
+                LaunchConfiguration('hil'), "' != 'true'",
             ])
         ),
     )
@@ -213,6 +224,7 @@ def generate_launch_description():
         model_arg,
         rtf_arg,
         path_source_arg,
+        hil_arg,
         params_file_arg,
         run_name_arg,
         results_dir_arg,

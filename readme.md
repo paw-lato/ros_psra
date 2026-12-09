@@ -135,53 +135,50 @@ source /opt/ros/jazzy/setup.bash
 colcon build --symlink-install --packages-select roboracer_sim
 ```
 
-### 2. Uruchomienie symulacji na PC (Docker)
+### 2. Seria eksperymentów HIL (jak `run_experiments`, ale percepcja + regulator na Jetsonie)
+
+**A. Tryb automatyczny przez SSH (`--hil-ssh`) — jedna komenda na PC:**
+
+PC otwiera jedno połączenie SSH do Jetsona (hasło tylko raz, jeśli nie ma kluczy), dla każdego eksperymentu wysyła `params.yaml`, odpala `hil_jetson.launch.py` na Jetsonie, uruchamia Gazebo + `evaluate_run` na PC (`rtf=1.0` domyślnie w HIL), zapisuje wyniki do `experiment_results/` i sprząta procesy na obu maszynach:
 
 ```bash
 export ROS_DOMAIN_ID=6
 source ~/ros2_ws/install/setup.bash
 
-# Terminal 1 – Gazebo + RViz + mostek (czas rzeczywisty rtf:=1.0)
-ros2 launch roboracer_sim simulation.launch.py track:=linefollower_track_easy rtf:=1.0
+# Wszystkie eksperymenty z experiments.yaml (albo wybrane przez --only / --controller)
+ros2 run roboracer_sim run_experiments \
+  --hil-ssh lsriw@<IP_JETSONA> \
+  --hil-ws ~/PSRiA/AdamekLatoGlodKur \
+  --only "stanley_cam_smooth,pid_cam_balanced,pp_cam_balanced" \
+  --name hil_jetson
 
-# Terminal 2 (opcjonalnie) – ewaluacja przejazdu
-ros2 run roboracer_sim evaluate_run --ros-args \
-  -p use_sim_time:=true \
-  -p controller_name:=pid_hil \
-  -p track:=linefollower_track_easy
+# Z podglądem Gazebo i RViz:
+ros2 run roboracer_sim run_experiments \
+  --hil-ssh lsriw@<IP_JETSONA> \
+  --only stanley_cam_smooth --gui --rviz --name hil_test
 ```
 
-### 3. Uruchomienie percepcji i regulatora na Jetsonie
-
-W **każdym** nowym terminalu na Jetsonie ustaw domenę i załaduj środowisko (nie dodawaj `install/setup.bash` do `~/.bashrc`, jeśli z Jetsona korzysta inny zespół):
+**B. Tryb ręczny HIL (bez SSH — dwa terminale: PC + Jetson):**
 
 ```bash
+# PC — symulacja + ewaluacja, przed każdym przejazdem wypisuje gotową komendę dla Jetsona:
+ros2 run roboracer_sim run_experiments --hil --only stanley_cam_smooth --gui --rviz
+
+# Jetson — jedno polecenie odpala line_perception + regulator z dokładnymi parametrami z experiments.yaml:
 cd ~/PSRiA/AdamekLatoGlodKur
 export ROS_DOMAIN_ID=6
-source /opt/ros/jazzy/setup.bash
-source install/setup.bash
+source /opt/ros/jazzy/setup.bash && source install/setup.bash
+ros2 launch roboracer_sim hil_jetson.launch.py experiment:=stanley_cam_smooth
 ```
 
-Sprawdzenie połączenia z PC (powinny być widoczne m.in. `/camera/color/image_raw`, `/odom_gt`, `/cmd_vel`, `/clock`):
+**C. Pojedynczy przejazd HIL przez `experiment.launch.py`:**
+
 ```bash
-ros2 topic list
+# PC:
+ros2 launch roboracer_sim experiment.launch.py controller:=stanley path_source:=camera hil:=true rtf:=1.0
+
+# Jetson:
+ros2 launch roboracer_sim hil_jetson.launch.py controller:=stanley path_source:=camera use_sim_time:=true
 ```
 
-**Tryb z kamerą (`line_perception` + regulator):**
-```bash
-# Terminal 1 na Jetsonie – percepcja linii z kamery
-ros2 run roboracer_sim line_perception --ros-args -p use_sim_time:=true
-
-# Terminal 2 na Jetsonie – wybrany regulator (jeden z poniższych)
-ros2 run roboracer_sim roboracer_pid --ros-args -p use_sim_time:=true -p use_camera:=true
-ros2 run roboracer_sim pure_pursuit --ros-args -p use_sim_time:=true -p path_source:=camera
-ros2 run roboracer_sim control_stanley --ros-args -p use_sim_time:=true -p path_source:=camera
-```
-
-**Tryb GT (CSV z `/track/get_path` + `/odom_gt`, bez `line_perception`):**
-```bash
-ros2 run roboracer_sim roboracer_pid --ros-args -p use_sim_time:=true -p use_camera:=false
-ros2 run roboracer_sim pure_pursuit --ros-args -p use_sim_time:=true -p path_source:=gt
-ros2 run roboracer_sim control_stanley --ros-args -p use_sim_time:=true -p path_source:=gt
-```
 

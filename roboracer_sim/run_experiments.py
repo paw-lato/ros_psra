@@ -8,8 +8,10 @@ import fnmatch
 import itertools
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
+import threading
 import time
 
 import yaml
@@ -30,6 +32,265 @@ CLEANUP_PATTERNS = (
     'track_viz',
     'ros_gz_sim',
 )
+
+
+JETSON_CLEANUP_PATTERNS = (
+    'hil_jetson.launch.py',
+    'line_perception',
+    'control_stanley',
+    'pure_pursuit',
+    'roboracer_pid',
+    'heading_pid',
+)
+
+
+def _remote_ws_expr(ws: str) -> str:
+    """Buduje bezpieczne wyrażenie bash dla ścieżki workspace'a na Jetsonie (obsługuje ~)."""
+    ws = ws.strip()
+    if ws == '~':
+        return '"$HOME"'
+    if ws.startswith('~/'):
+        return f'"$HOME/"{shlex.quote(ws[2:])}'
+    return shlex.quote(ws)
+
+
+class JetsonHilSession:
+    """Zarządza jednym połączeniem SSH ControlMaster z Jetsonem podczas serii HIL."""
+
+    def __init__(
+        self,
+        target: str,
+        ws: str,
+        domain_id: int,
+        camera_topic: str = '/camera/color/image_raw',
+        odom_topic: str = '/odom_gt',
+    ):
+        self.target = target
+        self.ws = ws
+        self.domain_id = int(domain_id)
+        self.camera_topic = camera_topic
+        self.odom_topic = odom_topic
+        self.socket_path = Path(f'/tmp/roboracer_hil_ssh_{os.getpid()}.sock')
+        self._connected = False
+
+    def _ssh_base(self) -> list[str]:
+        return [
+            'ssh',
+            '-o', f'ControlPath={self.socket_path}',
+            '-o', 'ControlMaster=no',
+            '-o', 'ServerAliveInterval=15',
+            '-o', 'ServerAliveCountMax=3',
+            self.target,
+        ]
+
+    def connect(self):
+        if self.socket_path.exists():
+            self.socket_path.unlink()
+
+        print(f'[HIL/SSH] Łączę z {self.target} (hasło, jeśli wymagane, tylko raz)...')
+        master_cmd = [
+            'ssh',
+            '-M',
+            '-S', str(self.socket_path),
+            '-o', 'ControlPersist=no',
+            '-o', 'ServerAliveInterval=15',
+            '-o', 'ServerAliveCountMax=3',
+            '-o', 'ConnectTimeout=10',
+            '-fN',
+            self.target,
+        ]
+        res = subprocess.run(master_cmd)
+        if res.returncode != 0:
+            raise SystemExit(
+                f'Nie udało się połączyć przez SSH z {self.target} (kod {res.returncode}).'
+            )
+        self._connected = True
+
+        # Weryfikacja workspace'a i obecności hil_jetson.launch.py na Jetsonie.
+        ws_expr = _remote_ws_expr(self.ws)
+        check_script = (
+            f'WS={ws_expr}\n'
+            'if [ ! -f "$WS/install/setup.bash" ]; then\n'
+            '  echo "ERR_NO_WS:$WS" >&2\n'
+            '  exit 10\n'
+            'fi\n'
+            'source /opt/ros/jazzy/setup.bash\n'
+            'source "$WS/install/setup.bash"\n'
+            'PREFIX="$(ros2 pkg prefix roboracer_sim 2>/dev/null || true)"\n'
+            'if [ -z "$PREFIX" ]; then\n'
+            '  echo "ERR_NO_PKG:$WS" >&2\n'
+            '  exit 12\n'
+            'fi\n'
+            'SHARE="$PREFIX/share/roboracer_sim"\n'
+            'if [ ! -f "$SHARE/launch/hil_jetson.launch.py" ]; then\n'
+            '  echo "ERR_NO_LAUNCH:$SHARE" >&2\n'
+            '  exit 11\n'
+            'fi\n'
+            'echo "OK:$SHARE"\n'
+        )
+        check = subprocess.run(
+            self._ssh_base() + ['bash -s'],
+            input=check_script,
+            text=True,
+            capture_output=True,
+        )
+        if check.returncode != 0:
+            self.close()
+            stderr = (check.stderr or '').strip()
+            if 'ERR_NO_WS:' in stderr:
+                raise SystemExit(
+                    f'Brak zbudowanego workspace\'a na Jetsonie ({self.ws}). '
+                    f'Ustaw poprawny --hil-ws albo zbuduj pakiet na Jetsonie.\n{stderr}'
+                )
+            if 'ERR_NO_PKG:' in stderr:
+                raise SystemExit(
+                    f'W workspace {self.ws} na Jetsonie brakuje pakietu roboracer_sim.\n'
+                    f'Zbuduj go na Jetsonie:\n'
+                    f'  cd {self.ws} && colcon build --symlink-install --packages-select roboracer_sim'
+                )
+            if 'ERR_NO_LAUNCH:' in stderr:
+                raise SystemExit(
+                    'Na Jetsonie brakuje pliku hil_jetson.launch.py w zainstalowanym pakiecie roboracer_sim.\n'
+                    'Zaktualizuj kod i przebuduj na Jetsonie:\n'
+                    f'  cd {self.ws}/src/roboracer_sim && git pull\n'
+                    f'  cd {self.ws} && colcon build --symlink-install --packages-select roboracer_sim'
+                )
+            raise SystemExit(
+                f'Weryfikacja środowiska ROS 2 na Jetsonie nie powiodła się:\n{stderr}'
+            )
+        print(f'[HIL/SSH] Połączono z {self.target} (ROS_DOMAIN_ID={self.domain_id}, {check.stdout.strip()})')
+
+    def upload_params(self, local_path: Path, remote_path: str):
+        subprocess.run(
+            self._ssh_base() + [f'cat > {shlex.quote(remote_path)}'],
+            input=local_path.read_bytes(),
+            check=True,
+        )
+
+    def cleanup(self, label: str = '', wait_sec: float = 10.0):
+        if not self._connected:
+            return
+        prefix = f'[{label}] ' if label else ''
+        remote_py = f"""
+import os, signal, subprocess, time
+patterns = {JETSON_CLEANUP_PATTERNS!r}
+my_pids = {{os.getpid(), os.getppid()}}
+def find_matches():
+    out = subprocess.check_output(['ps', '-eo', 'pid,args'], text=True)
+    found = []
+    for line in out.splitlines()[1:]:
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        args = parts[1]
+        if pid in my_pids or 'sshd' in args:
+            continue
+        if any(p in args for p in patterns):
+            found.append(pid)
+    return found
+
+pids = find_matches()
+if not pids:
+    print('clean')
+    raise SystemExit(0)
+for pid in pids:
+    try:
+        os.kill(pid, signal.SIGINT)
+    except ProcessLookupError:
+        pass
+deadline = time.time() + {float(wait_sec)}
+while time.time() < deadline:
+    if not find_matches():
+        print(f'stopped_sigint:{{len(pids)}}')
+        raise SystemExit(0)
+    time.sleep(0.3)
+rem = find_matches()
+for pid in rem:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+time.sleep(0.5)
+print(f'stopped_sigkill:{{len(rem)}}')
+"""
+        res = subprocess.run(
+            self._ssh_base() + ['python3 -'],
+            input=remote_py,
+            text=True,
+            capture_output=True,
+        )
+        status = (res.stdout or '').strip() or f'rc={res.returncode}'
+        print(f'{prefix}[JETSON] Cleanup: {status}')
+
+    def start_nodes(
+        self,
+        controller: str,
+        path_source: str,
+        remote_params_path: str,
+    ) -> tuple[subprocess.Popen, threading.Thread]:
+        ws_expr = _remote_ws_expr(self.ws)
+        remote_cmd = (
+            f'export ROS_DOMAIN_ID={self.domain_id} && '
+            'export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET && '
+            'unset ROS_LOCALHOST_ONLY && '
+            'source /opt/ros/jazzy/setup.bash && '
+            f'source {ws_expr}/install/setup.bash && '
+            'exec ros2 launch roboracer_sim hil_jetson.launch.py '
+            f'controller:={shlex.quote(controller)} '
+            f'path_source:={shlex.quote(path_source)} '
+            'use_sim_time:=true '
+            f'params_file:={shlex.quote(remote_params_path)} '
+            f'camera_topic:={shlex.quote(self.camera_topic)} '
+            f'odom_topic:={shlex.quote(self.odom_topic)}'
+        )
+        proc = subprocess.Popen(
+            self._ssh_base() + [f'bash -c {shlex.quote(remote_cmd)}'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+
+        def _stream():
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    print(f'[JETSON] {line}', end='', flush=True)
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=_stream, daemon=True)
+        thread.start()
+        return proc, thread
+
+    def stop_nodes(self, proc, thread, label: str):
+        self.cleanup(label=label)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=8.0)
+            except subprocess.TimeoutExpired:
+                stop_process_group(proc, f'{label}/JETSON', soft_timeout=3.0)
+        if thread is not None:
+            thread.join(timeout=2.0)
+
+    def close(self):
+        if self._connected:
+            subprocess.run(
+                ['ssh', '-S', str(self.socket_path), '-O', 'exit', self.target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._connected = False
+        if self.socket_path.exists():
+            try:
+                self.socket_path.unlink()
+            except OSError:
+                pass
 
 
 def default_config_path() -> Path:
@@ -55,7 +316,11 @@ def default_results_root() -> Path:
 
 def write_ros_params_yaml(path: Path, params: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {'/**': {'ros__parameters': params or {}}}
+    normalized = {
+        k: (float(v) if isinstance(v, int) and not isinstance(v, bool) else v)
+        for k, v in (params or {}).items()
+    }
+    payload = {'/**': {'ros__parameters': normalized}}
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding='utf-8')
 
 
@@ -191,8 +456,8 @@ def _pgrep_matching():
         pid_s, args = parts
         if not any(pat in args for pat in CLEANUP_PATTERNS):
             continue
-        # Nie zabijaj samego runnera.
-        if 'run_experiments' in args:
+        # Nie zabijaj samego runnera ani sesji SSH do Jetsona.
+        if 'run_experiments' in args or args.startswith('ssh ') or '/ssh ' in args:
             continue
         try:
             matches.append((int(pid_s), args))
@@ -258,7 +523,30 @@ def stop_process_group(proc, label: str, soft_timeout: float = 15.0):
     proc.wait()
 
 
-def run_single(exp: dict, defaults: dict, results_dir: Path):
+def _build_pc_env(hil_mode: bool, domain_id: int | None):
+    if not hil_mode and domain_id is None:
+        return None
+    env = os.environ.copy()
+    if domain_id is not None:
+        env['ROS_DOMAIN_ID'] = str(domain_id)
+    env['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'SUBNET'
+    env.pop('ROS_LOCALHOST_ONLY', None)
+    return env
+
+
+def run_single(
+    exp: dict,
+    defaults: dict,
+    results_dir: Path,
+    hil_mode: bool = False,
+    hil_session: JetsonHilSession | None = None,
+    hil_domain: int | None = None,
+    hil_ws: str = '~/PSRiA/AdamekLatoGlodKur',
+    hil_camera_topic: str = '/camera/color/image_raw',
+    hil_odom_topic: str = '/odom_gt',
+    hil_start_delay: float = 3.0,
+    no_prompt: bool = False,
+):
     name = str(exp['name'])
     controller = str(exp['controller'])
     easy = bool(exp.get('easy', defaults.get('easy', True)))
@@ -281,12 +569,15 @@ def run_single(exp: dict, defaults: dict, results_dir: Path):
         traj.unlink()
 
     cleanup_simulation(label=name)
+    if hil_session is not None:
+        hil_session.cleanup(label=name)
 
     cmd = [
         'ros2', 'launch', 'roboracer_sim', 'experiment.launch.py',
         f'controller:={controller}',
         f'easy:={"true" if easy else "false"}',
         f'path_source:={path_source}',
+        f'hil:={"true" if hil_mode else "false"}',
         f'gui:={"true" if gui else "false"}',
         f'rviz:={"true" if rviz else "false"}',
         f'rtf:={rtf}',
@@ -299,20 +590,93 @@ def run_single(exp: dict, defaults: dict, results_dir: Path):
         f'start_timeout:={start_timeout}',
     ]
 
-    print(f'\n=== [{name}] controller={controller}, path_source={path_source}, rtf={rtf} ===')
+    mode_tag = (
+        f'HIL/SSH({hil_session.target})'
+        if hil_session is not None
+        else ('HIL/manual' if hil_mode else 'PC')
+    )
+    print(f'\n=== [{name}] mode={mode_tag}, controller={controller}, path_source={path_source}, rtf={rtf} ===')
     print(' '.join(cmd))
 
-    proc = subprocess.Popen(cmd, start_new_session=True)
+    # Tryb ręczny HIL (bez SSH): pokaż gotową komendę dla Jetsona.
+    if hil_mode and hil_session is None:
+        dom = hil_domain if hil_domain is not None else int(os.environ.get('ROS_DOMAIN_ID', '0'))
+        base_name = name.split('__', 1)[0]
+        print('\n--- Uruchom na Jetsonie ---')
+        print(f'cd {hil_ws} && export ROS_DOMAIN_ID={dom} && source /opt/ros/jazzy/setup.bash && source install/setup.bash')
+        print(
+            f'ros2 launch roboracer_sim hil_jetson.launch.py '
+            f'controller:={controller} path_source:={path_source} '
+            f'experiment:={base_name} use_sim_time:=true '
+            f'camera_topic:={hil_camera_topic} odom_topic:={hil_odom_topic}'
+        )
+        if exp.get('params'):
+            p_str = ', '.join(f'{k}={v}' for k, v in exp['params'].items())
+            print(f'# Parametry tego przebiegu ({params_path}): {p_str}')
+        print('---------------------------')
+        if not no_prompt:
+            input('>>> Uruchom powyższe na Jetsonie i wciśnij Enter, aby wystartować symulację na PC... ')
+
+    pc_env = _build_pc_env(hil_mode, hil_domain)
+    proc = subprocess.Popen(cmd, env=pc_env, start_new_session=True)
+    jetson_proc = None
+    jetson_thread = None
+
     try:
-        proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        print(f'[{name}] Timeout ({timeout_sec:.0f}s)')
-        stop_process_group(proc, name)
+        if hil_session is not None:
+            # Poczekaj chwilę, aż Gazebo/mostek na PC wystartuje, potem odpal Jetsona.
+            delay_end = time.time() + max(0.0, hil_start_delay)
+            while time.time() < delay_end:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.2)
+
+            if proc.poll() is None:
+                safe_name = ''.join(c if c.isalnum() or c in '._-' else '_' for c in name)
+                remote_params = f'/tmp/roboracer_hil_params_{safe_name}.yaml'
+                hil_session.upload_params(params_path, remote_params)
+                print(f'[{name}] Startuję hil_jetson.launch.py na {hil_session.target}...')
+                jetson_proc, jetson_thread = hil_session.start_nodes(
+                    controller=controller,
+                    path_source=path_source,
+                    remote_params_path=remote_params,
+                )
+
+            deadline = time.time() + timeout_sec
+            while True:
+                if proc.poll() is not None:
+                    break
+                if jetson_proc is not None and jetson_proc.poll() is not None:
+                    print(
+                        f'[{name}] BŁĄD: proces na Jetsonie zakończył się przedwcześnie '
+                        f'(kod={jetson_proc.returncode}) — zatrzymuję symulację na PC.'
+                    )
+                    stop_process_group(proc, name)
+                    break
+                if time.time() >= deadline:
+                    print(f'[{name}] Timeout ({timeout_sec:.0f}s)')
+                    stop_process_group(proc, name)
+                    break
+                time.sleep(0.5)
+        else:
+            try:
+                proc.wait(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                print(f'[{name}] Timeout ({timeout_sec:.0f}s)')
+                stop_process_group(proc, name)
     except KeyboardInterrupt:
         print(f'\n[{name}] Przerwano przez użytkownika')
+        if hil_session is not None:
+            hil_session.stop_nodes(jetson_proc, jetson_thread, name)
+            jetson_proc = None
         stop_process_group(proc, name)
         cleanup_simulation(label=name)
         raise
+    finally:
+        if hil_session is not None and jetson_proc is not None:
+            hil_session.stop_nodes(jetson_proc, jetson_thread, name)
+        if proc.poll() is None:
+            stop_process_group(proc, name)
 
     cleanup_simulation(label=name)
 
@@ -353,12 +717,24 @@ def print_summary(results_dir: Path):
     print(f'\nSzczegóły i wykresy: notebooks/experiment_dashboard.ipynb ({results_dir.name})')
 
 
-def print_plan(experiments: list[dict], defaults: dict, results_dir: Path):
+def print_plan(
+    experiments: list[dict],
+    defaults: dict,
+    results_dir: Path,
+    hil_mode: bool = False,
+    hil_ssh: str = '',
+    hil_domain: int | None = None,
+):
     track = 'easy' if defaults.get('easy', True) else 'hard'
+    hil_str = (
+        f' | hil=ssh({hil_ssh}), domain={hil_domain}'
+        if hil_ssh
+        else (f' | hil=manual, domain={hil_domain}' if hil_mode else '')
+    )
     print(
         f'Plan: {len(experiments)} przejazdów | track={track} '
         f'| path_source={defaults.get("path_source", "camera")} '
-        f'| rtf={defaults.get("rtf", 1.0)} | results_dir={results_dir}'
+        f'| rtf={defaults.get("rtf", 1.0)}{hil_str} | results_dir={results_dir}'
     )
     name_w = max(24, max(len(str(e['name'])) for e in experiments) + 2)
     print(f"{'run_name':<{name_w}} {'controller':<13} params")
@@ -447,12 +823,65 @@ def main(args=None):
         help='Nadpisz maksymalny czas symulacji okrążenia [s]',
     )
     parser.add_argument(
+        '--hil',
+        action='store_true',
+        help='Tryb HIL (ręczny): PC uruchamia tylko symulację i ewaluację, percepcja i regulator na Jetsonie',
+    )
+    parser.add_argument(
+        '--hil-ssh',
+        default='',
+        help='Tryb HIL automatyczny przez SSH do Jetsona (np. lsriw@192.168.1.50)',
+    )
+    parser.add_argument(
+        '--hil-ws',
+        default='~/PSRiA/AdamekLatoGlodKur',
+        help='Ścieżka workspace\'a ROS 2 na Jetsonie (domyślnie: ~/PSRiA/AdamekLatoGlodKur)',
+    )
+    parser.add_argument(
+        '--hil-domain',
+        type=int,
+        default=None,
+        help='ROS_DOMAIN_ID dla PC i Jetsona (domyślnie bieżąca zmienna $ROS_DOMAIN_ID)',
+    )
+    parser.add_argument(
+        '--hil-camera-topic',
+        default='/camera/color/image_raw',
+        help='Temat obrazu dla line_perception na Jetsonie',
+    )
+    parser.add_argument(
+        '--hil-odom-topic',
+        default='/odom_gt',
+        help='Temat odometrii dla regulatora na Jetsonie',
+    )
+    parser.add_argument(
+        '--hil-start-delay',
+        type=float,
+        default=3.0,
+        help='Opóźnienie [s] po starcie Gazebo na PC przed uruchomieniem węzłów na Jetsonie (--hil-ssh)',
+    )
+    parser.add_argument(
+        '--no-prompt',
+        action='store_true',
+        help='W ręcznym trybie --hil nie czekaj na Enter przed startem symulacji',
+    )
+    parser.add_argument(
         '--dry-run', '--list',
         dest='dry_run',
         action='store_true',
         help='Pokaż rozwiniętą listę eksperymentów i parametrów bez uruchamiania Gazebo',
     )
     parsed = parser.parse_args(args)
+
+    hil_ssh = parsed.hil_ssh.strip()
+    hil_mode = bool(parsed.hil or hil_ssh)
+    if hil_mode:
+        if parsed.hil_domain is not None:
+            hil_domain = parsed.hil_domain
+        else:
+            raw_dom = os.environ.get('ROS_DOMAIN_ID', '0').strip() or '0'
+            hil_domain = int(raw_dom)
+    else:
+        hil_domain = parsed.hil_domain
 
     cfg = yaml.safe_load(Path(parsed.config).read_text(encoding='utf-8')) or {}
     defaults = dict(cfg.get('defaults', {}))
@@ -466,6 +895,9 @@ def main(args=None):
         defaults['rviz'] = True
     if parsed.rtf is not None:
         defaults['rtf'] = parsed.rtf
+    elif hil_mode:
+        # W HIL sprzęt (Jetson) działa w czasie rzeczywistym — nie przyśpieszaj Gazebo do 5x.
+        defaults['rtf'] = 1.0
     if parsed.stall_timeout is not None:
         defaults['stall_timeout'] = parsed.stall_timeout
     if parsed.max_sim_time is not None:
@@ -498,8 +930,29 @@ def main(args=None):
         raise SystemExit('Brak eksperymentów do uruchomienia.')
 
     if parsed.dry_run:
-        print_plan(experiments, defaults, results_dir)
+        print_plan(
+            experiments,
+            defaults,
+            results_dir,
+            hil_mode=hil_mode,
+            hil_ssh=hil_ssh,
+            hil_domain=hil_domain,
+        )
         return
+
+    if hil_mode and os.environ.get('ROS_LOCALHOST_ONLY') == '1':
+        print('[HIL] UWAGA: ROS_LOCALHOST_ONLY=1 było ustawione — nadpisuję na komunikację w sieci (SUBNET).')
+
+    hil_session = None
+    if hil_ssh:
+        hil_session = JetsonHilSession(
+            target=hil_ssh,
+            ws=parsed.hil_ws,
+            domain_id=hil_domain,
+            camera_topic=parsed.hil_camera_topic,
+            odom_topic=parsed.hil_odom_topic,
+        )
+        hil_session.connect()
 
     results_dir.mkdir(parents=True, exist_ok=True)
     (results_dir / 'batch_config.yaml').write_text(
@@ -509,12 +962,32 @@ def main(args=None):
 
     print(f'Katalog wyników: {results_dir}')
     print(f'Liczba eksperymentów: {len(experiments)}')
+    if hil_mode:
+        print(
+            f'Tryb HIL: {"SSH -> " + hil_ssh if hil_ssh else "ręczny"} '
+            f'| ROS_DOMAIN_ID={hil_domain} | rtf={defaults.get("rtf", 1.0)}'
+        )
 
     try:
         for exp in experiments:
-            run_single(exp, defaults, results_dir)
+            run_single(
+                exp,
+                defaults,
+                results_dir,
+                hil_mode=hil_mode,
+                hil_session=hil_session,
+                hil_domain=hil_domain,
+                hil_ws=parsed.hil_ws,
+                hil_camera_topic=parsed.hil_camera_topic,
+                hil_odom_topic=parsed.hil_odom_topic,
+                hil_start_delay=parsed.hil_start_delay,
+                no_prompt=parsed.no_prompt,
+            )
     except KeyboardInterrupt:
         print('\nPrzerwano serię — generuję podsumowanie z dotychczasowych wyników.')
+    finally:
+        if hil_session is not None:
+            hil_session.close()
 
     print_summary(results_dir)
 
