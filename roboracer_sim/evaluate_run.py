@@ -56,7 +56,8 @@ def distance_point_to_segment(px, py, ax, ay, bx, by):
 
 
 def lateral_error_and_progress(px, py, points, segment_lengths, prev_s=None):
-    # CTE = min odległość; postęp s wybierany ciągle względem prev_s.
+    # Cross-Track Error (CTE) = min odległość do polilinii;
+    # postęp s wybierany ciągle względem prev_s.
     # Na zamkniętej pętli start≈meta: s=0 i s=L to ten sam punkt — NIE używamy
     # zawinięcia (bo |0−L|_wrap=0), tylko abs(s−prev_s) na odcinku [0, L].
     candidates = []
@@ -163,10 +164,14 @@ class EvaluateRun(Node):
         self.total_path_length = path_length(self.path)
         self.start_x, self.start_y = self.path[0]
 
-        ########### BUFER POMIARÓW #########
-        self.lateral_errors = []  # błąd poprzeczny [m]
-        self.speeds = []          # prędkość chwilowa [m/s]
-        self.trajectory = []      # (t, x, y, speed, cte)
+                ########### BUFER POMIARÓW #########
+        self.lateral_errors = []       # Cross-Track Error [m] (błąd poprzeczny)
+        self.along_track_errors = []   # Along-Track Error [m] (distance_traveled − s)
+        self.absolute_track_errors = []  # Absolute Track Error [m] = hypot(CTE, along)
+        self.relative_track_errors = []  # Relative Track Error [-] = ATE / długość GT
+        self.speeds = []               # prędkość chwilowa [m/s]
+        # (t, x, y, speed, cte, along, ate, rte)
+        self.trajectory = []
         self.distance_traveled = 0.0
         self.prev_x = None
         self.prev_y = None
@@ -251,9 +256,21 @@ class EvaluateRun(Node):
                 self.left_start_zone = True
                 self.get_logger().info('Opuszczono strefę startu — liczę okrążenie.')
 
+        # Along-Track: przebyty dystans vs postęp rzutu na GT.
+        e_along = self.distance_traveled - s
+        # Absolute Track Error: łączny błąd toru (poprzeczny + wzdłużny).
+        e_ate = math.hypot(e_lat, e_along)
+        # Relative Track Error: ATE względem długości toru GT.
+        e_rte = e_ate / self.total_path_length if self.total_path_length > 1e-9 else 0.0
+
         self.lateral_errors.append(e_lat)
+        self.along_track_errors.append(e_along)
+        self.absolute_track_errors.append(e_ate)
+        self.relative_track_errors.append(e_rte)
         self.speeds.append(speed)
-        self.trajectory.append((self.elapsed_seconds(), x, y, speed, e_lat))
+        self.trajectory.append(
+            (self.elapsed_seconds(), x, y, speed, e_lat, e_along, e_ate, e_rte)
+        )
         self.sample_count += 1
 
         # Koniec okrążenia: był poza strefą + ≥90% toru + powrót do startu.
@@ -331,29 +348,56 @@ class EvaluateRun(Node):
             return 0.0
         return (self.get_clock().now() - self.t0).nanoseconds / 1e9
 
+    def _error_block(self, title, values, unit='m'):
+        if not values:
+            return (
+                f'  -- {title} --\n'
+                f'  RMSE [{unit}]            : 0.0000\n'
+                f'  mean [{unit}]            : 0.0000\n'
+                f'  max [{unit}]             : 0.0000\n'
+                f'  min [{unit}]             : 0.0000\n'
+            )
+        return (
+            f'  -- {title} --\n'
+            f'  RMSE [{unit}]            : {rmse(values):.4f}\n'
+            f'  mean [{unit}]            : {mean(values):.4f}\n'
+            f'  max [{unit}]             : {max(values):.4f}\n'
+            f'  min [{unit}]             : {min(values):.4f}\n'
+        )
+
     def print_partial_report(self):
         e = self.lateral_errors
+        along = self.along_track_errors
+        ate = self.absolute_track_errors
+        rte = self.relative_track_errors
         v = self.speeds
         self.get_logger().info(
             '---------- raport okresowy ----------\n'
             f'  controller     : {self.controller_name}\n'
             f'  czas [s]       : {self.elapsed_seconds():.1f}\n'
             f'  próbki         : {self.sample_count}\n'
-            f'  CTE RMSE [m]   : {rmse(e):.4f}\n'
-            f'  CTE mean [m]   : {mean(e):.4f}\n'
-            f'  CTE max [m]    : {max(e):.4f}\n'
-            f'  CTE min [m]    : {min(e):.4f}\n'
-            f'  v mean [m/s]   : {mean(v):.3f}\n'
-            f'  v max [m/s]    : {max(v):.3f}\n'
-            f'  v min [m/s]    : {min(v):.3f}\n'
-            f'  dystans [m]    : {self.distance_traveled:.2f}\n'
-            f'  postęp toru [m]: {self.max_progress_s:.2f} / {self.total_path_length:.2f}\n'
+            f'  Cross-Track Error (CTE) RMSE [m] : {rmse(e):.4f}\n'
+            f'  Cross-Track Error (CTE) mean [m] : {mean(e):.4f}\n'
+            f'  Along-Track Error RMSE [m]       : {rmse(along):.4f}\n'
+            f'  Along-Track Error mean [m]       : {mean(along):.4f}\n'
+            f'  Absolute Track Error (ATE) RMSE [m] : {rmse(ate):.4f}\n'
+            f'  Absolute Track Error (ATE) mean [m] : {mean(ate):.4f}\n'
+            f'  Relative Track Error (RTE) RMSE [-] : {rmse(rte):.6f}\n'
+            f'  Relative Track Error (RTE) mean [-] : {mean(rte):.6f}\n'
+            f'  velocity mean [m/s] : {mean(v):.3f}\n'
+            f'  velocity max [m/s]  : {max(v):.3f}\n'
+            f'  velocity min [m/s]  : {min(v):.3f}\n'
+            f'  dystans [m]         : {self.distance_traveled:.2f}\n'
+            f'  postęp toru [m]     : {self.max_progress_s:.2f} / {self.total_path_length:.2f}\n'
             f'------------------------------------'
         )
 
     ########### RAPORT KOŃCOWY #########
     def print_final_report(self):
         e = self.lateral_errors
+        along = self.along_track_errors
+        ate = self.absolute_track_errors
+        rte = self.relative_track_errors
         v = self.speeds
         t = self.elapsed_seconds()
         avg_v = self.distance_traveled / t if t > 1e-6 else 0.0
@@ -367,19 +411,18 @@ class EvaluateRun(Node):
             f'{reason_line}'
             f'  {time_label:<21}: {t:.2f}\n'
             f'  próbki               : {self.sample_count}\n'
-            f'  -- błąd poprzeczny (CTE) --\n'
-            f'  RMSE [m]             : {rmse(e):.4f}\n'
-            f'  mean [m]             : {mean(e):.4f}\n'
-            f'  max [m]              : {max(e) if e else 0.0:.4f}\n'
-            f'  min [m]              : {min(e) if e else 0.0:.4f}\n'
+            f'{self._error_block("Cross-Track Error (CTE) — błąd poprzeczny", e, "m")}'
+            f'{self._error_block("Along-Track Error — błąd wzdłużny (dystans − postęp GT)", along, "m")}'
+            f'{self._error_block("Absolute Track Error (ATE) — hypot(CTE, along)", ate, "m")}'
+            f'{self._error_block("Relative Track Error (RTE) — ATE / długość GT", rte, "-")}'
             f'  -- analiza szybkościowa --\n'
-            f'  v mean (z twist)     : {mean(v):.3f} m/s\n'
-            f'  v max                : {max(v) if v else 0.0:.3f} m/s\n'
-            f'  v min                : {min(v) if v else 0.0:.3f} m/s\n'
-            f'  dystans trajektorii  : {self.distance_traveled:.2f} m\n'
-            f'  v średnia (s/t)      : {avg_v:.3f} m/s\n'
-            f'  długość GT           : {self.total_path_length:.2f} m\n'
-            f'  max postęp na GT     : {self.max_progress_s:.2f} m\n'
+            f'  velocity mean (z twist): {mean(v):.3f} m/s\n'
+            f'  velocity max           : {max(v) if v else 0.0:.3f} m/s\n'
+            f'  velocity min           : {min(v) if v else 0.0:.3f} m/s\n'
+            f'  dystans trajektorii    : {self.distance_traveled:.2f} m\n'
+            f'  velocity średnia (s/t) : {avg_v:.3f} m/s\n'
+            f'  długość GT             : {self.total_path_length:.2f} m\n'
+            f'  max postęp na GT       : {self.max_progress_s:.2f} m\n'
             f'=================================================='
         )
 
@@ -395,20 +438,32 @@ class EvaluateRun(Node):
         traj_path = run_dir / 'trajectory.csv'
         with open(traj_path, 'w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
-            writer.writerow(['t', 'x', 'y', 'speed', 'cte'])
+            writer.writerow([
+                't', 'x', 'y', 'speed',
+                'cross_track_error_m', 'along_track_error_m',
+                'absolute_track_error_m', 'relative_track_error',
+            ])
             for row in self.trajectory:
-                writer.writerow([f'{val:.4f}' for val in row])
+                writer.writerow([f'{val:.6f}' for val in row])
 
         e = self.lateral_errors
+        along = self.along_track_errors
+        ate = self.absolute_track_errors
+        rte = self.relative_track_errors
         v = self.speeds
         t = self.elapsed_seconds()
         avg_v = self.distance_traveled / t if t > 1e-6 else 0.0
 
         header = [
             'run_name', 'controller', 'path_source', 'track',
-            'finished', 'lap_time_s', 'cte_rmse_m', 'cte_mean_m',
-            'cte_max_m', 'cte_min_m', 'v_mean_mps', 'v_max_mps',
-            'v_avg_mps', 'distance_m', 'progress_m', 'gt_length_m',
+            'finished', 'lap_time_s',
+            'cte_rmse_m', 'cte_mean_m', 'cte_max_m', 'cte_min_m',
+            'along_track_rmse_m', 'along_track_mean_m',
+            'along_track_max_m', 'along_track_min_m',
+            'ate_rmse_m', 'ate_mean_m', 'ate_max_m', 'ate_min_m',
+            'rte_rmse', 'rte_mean', 'rte_max', 'rte_min',
+            'v_mean_mps', 'v_max_mps', 'v_avg_mps',
+            'distance_m', 'progress_m', 'gt_length_m',
             'fail_reason',
         ]
         new_row = {
@@ -422,6 +477,18 @@ class EvaluateRun(Node):
             'cte_mean_m': f'{mean(e):.5f}',
             'cte_max_m': f'{max(e) if e else 0.0:.5f}',
             'cte_min_m': f'{min(e) if e else 0.0:.5f}',
+            'along_track_rmse_m': f'{rmse(along):.5f}',
+            'along_track_mean_m': f'{mean(along):.5f}',
+            'along_track_max_m': f'{max(along) if along else 0.0:.5f}',
+            'along_track_min_m': f'{min(along) if along else 0.0:.5f}',
+            'ate_rmse_m': f'{rmse(ate):.5f}',
+            'ate_mean_m': f'{mean(ate):.5f}',
+            'ate_max_m': f'{max(ate) if ate else 0.0:.5f}',
+            'ate_min_m': f'{min(ate) if ate else 0.0:.5f}',
+            'rte_rmse': f'{rmse(rte):.8f}',
+            'rte_mean': f'{mean(rte):.8f}',
+            'rte_max': f'{max(rte) if rte else 0.0:.8f}',
+            'rte_min': f'{min(rte) if rte else 0.0:.8f}',
             'v_mean_mps': f'{mean(v):.4f}',
             'v_max_mps': f'{max(v) if v else 0.0:.4f}',
             'v_avg_mps': f'{avg_v:.4f}',
